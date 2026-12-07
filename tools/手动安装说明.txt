@@ -1,0 +1,58 @@
+pdf2md 装不上 PyMuPDF —— 手动处理办法
+======================================
+
+【症状】
+pip 报：ERROR: Could not find a version that satisfies the requirement pymupdf
+        (from versions: none)
+
+【为什么】
+"from versions: none" 表示 pip 一个可用版本都没找到，
+不是网络问题（网络不通会报 Connection / timeout 错误）。
+
+真正原因：PyMuPDF 新版本要求较高的 Python。
+  pymupdf 2.2       需要 Python 3.11+
+  pymupdf 1.28.2    需要 Python 3.10+
+  pymupdf 1.26.5    需要 Python 3.9+
+  pymupdf 1.24.11   需要 Python 3.8+
+  pymupdf 1.22.5    需要 Python 3.7+
+
+公司电脑如果是 Python 3.8/3.9，直接 pip install pymupdf 就会一个版本都找不到。
+
+【办法一：装匹配你 Python 的老版本 PyMuPDF】
+
+1) 先看你的 Python 是几版几位的，cmd 里敲：
+       python -c "import sys,platform;print(sys.version);print(platform.architecture())"
+
+2) 按结果挑命令执行：
+
+   Python 3.9  →  python -m pip install "pymupdf==1.26.5" -i https://pypi.tuna.tsinghua.edu.cn/simple
+   Python 3.10 →  python -m pip install "pymupdf==1.28.2" -i https://pypi.tuna.tsinghua.edu.cn/simple
+   Python 3.8  →  python -m pip install "pymupdf==1.24.11" -i https://pypi.tuna.tsinghua.edu.cn/simple
+   Python 3.11+→  python -m pip install pymupdf -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+3) 验证：
+       python -c "import fitz; print('ok')"
+   打印 ok 就成功了。
+
+【办法二：直接装新 Python（推荐，一劳永逸）】
+   去 https://www.python.org/downloads/ 下 3.12
+   安装第一屏最下面 "Add python.exe to PATH" 一定要勾上。
+   装完把 cmd 全关掉重开，再跑 convert.bat。
+
+【办法三：python 命令弹出微软应用商店】
+   说明 PATH 里是微软的假 Python 占位符。
+   到  设置 → 应用 → 高级应用设置 → 应用执行别名
+   把 python.exe 和 python3.exe 两个开关都关掉。
+   然后装新版 Python 并勾 Add to PATH。
+
+【办法四：镜像也连不上】
+   换这几个镜像逐个试（把 -i 后面地址换掉）：
+       https://mirrors.aliyun.com/pypi/simple/
+       https://mirrors.cloud.tencent.com/pypi/simple
+       https://pypi.org/simple
+
+【办法五：公司电脑不让装】
+   那就把 PDF 拷回家，或换台电脑跑。
+
+【还是不行】
+   把完整报错文字复制发我，我看具体卡在哪。
