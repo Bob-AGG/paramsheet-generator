@@ -89,18 +89,19 @@ def collect(std_db=STD_DB):
     旧脚本按 std_v=='400/230V' 字符串比对 → 漏收 702 条。改为按线电压段匹配
     dict_voltage（用户 2026-11-17 定的标准电压清单），规则本身不变。
 
-    2026-12-08 用户二次指示：「电压与刚才发你不符合的不要直接放到非标。
-    把电压改掉然后放到标准一份」→ 三相电压不合口径的，不再一律踢去非标，
-    而是按该动力的标准档改写后收进标准索引，原值写 orig_std_v 备查。
-      ① 中高压（线电压 >= 1000V）不改 —— 那是真高压机组，改成 400 等于编数据
-      ② 该动力在同频率已有标准档 → 对齐过去（有据可依）
-      ③ 该动力无任何标准档 → 按就近原则：50Hz→400；60Hz 线电压 <260→220，>=260→440
+    2026-12-08 用户最终口径（11:48 澄清，推翻此前「改电压」做法）：
+      「标准参数单，电压都要遵循 50Hz 400V、60Hz 220 或 440V 的标准，
+        然后不同的电压就放到非标。不能出现一款机组出现在非标库里但是没有在标准库里。
+        非标是由标准的延伸来的。」
+    → 标准索引**只收真标准电压**，绝不改写电压（改写等于编造数据）。
+    → 三相非标准电压的记录不进标准索引，其去向由 tools/std_nonstd_audit.py 统一审计。
+    → 单相按用户 11:30 指示：不做电压过滤，提取到多少收多少。
     """
     valid_sets = std_line_voltages(std_db)
     c = sqlite3.connect(std_db)
     c.row_factory = sqlite3.Row
-    # ---------- 第一遍：读全部 zone=std 记录，并按「动力」收集其标准档 ----------
-    recs = []
+    out = []
+    skipped = []      # 三相电压不合口径 → 不进标准索引（不改写）
     for r in c.execute("select name, model, shell_code, family_code, data, updated_at "
                        "from models where zone='std'"):
         try:
@@ -113,70 +114,24 @@ def collect(std_db=STD_DB):
         fv = freqs.get(cur) or {}
         pn = parse_name(r['name'])
         sv = (cm.get('std_v') or '').strip()
-        is_single = is_single_phase(phase_of(freqs, cur))
-        recs.append(dict(row=r, cm=cm, fv=fv, cur=cur, pn=pn, sv=sv,
-                         is_single=is_single, ok=None, new_sv=sv))
-    c.close()
-
-    # 动力 -> 频率 -> 已有标准档集合（只统计三相，判依据用）
-    eng_std = {}
-    for it in recs:
-        if it['is_single']:
-            continue
-        vol = line_of(it['sv'])
-        valid = valid_sets.get((it['cur'], False), set())
-        if vol not in valid:
-            continue
-        key = _eng_key(it['cm'])
-        if not key:
-            continue
-        eng_std.setdefault(key, {}).setdefault(it['cur'], set()).add(vol)
-
-    # ---------- 第二遍：判定/改写 ----------
-    out = []
-    skipped = []      # 仍不收进索引（中高压）
-    rewritten = []    # 改了电压的
-    for it in recs:
-        cur, sv = it['cur'], it['sv']
-        if it['is_single']:
-            # 用户 2026-12-08：「单相先不管，提取到多少就多少」→ 不判电压
-            it['ok'] = True
-        else:
-            vol = line_of(sv)
-            valid = valid_sets.get((cur, False), set())
-            if vol in valid:
-                it['ok'] = True
-            elif _is_hv(vol):
-                # 中高压绝不改写（DECISIONS 第 3 条：中高压一律视为非标）
-                it['ok'] = False
-                skipped.append((it['row']['name'], sv))
-            else:
-                tgt = _pick_std_volt(eng_std, _eng_key(it['cm']), cur, vol)
-                if tgt:
-                    it['ok'] = True
-                    it['new_sv'] = tgt
-                    rewritten.append((it['row']['name'], sv, tgt))
-                else:
-                    it['ok'] = False
-                    skipped.append((it['row']['name'], sv))
-
-        if not it['ok']:
-            continue
-        r, pn = it['row'], it['pn']
-        cm, fv = it['cm'], it['fv']
+        # 单相：用户 2026-12-08「单相先不管，提取到多少就多少」→ 不判电压
+        if not is_single_phase(phase_of(freqs, cur)):
+            if line_of(sv) not in valid_sets.get((cur, False), set()):
+                skipped.append((r['name'], sv))
+                continue
         out.append({
             'name': r['name'],
             'model_code': pn['model_code'] or r['model'] or '',
             'e_model': (cm.get('e_model') or pn['engine_model'] or '').strip(),
             'e_brand': (cm.get('e_brand') or '').strip(),
-            'std_v': it['new_sv'],
+            'std_v': sv,          # 真实电压，绝不改写
             'shell_code': r['shell_code'],
             'family_code': r['family_code'],
             'prp_kva': fv.get('prp_kva') or '',
             'updated_at': r['updated_at'],
-            'orig_std_v': it['sv'] if it['new_sv'] != it['sv'] else None,
         })
-    return out, skipped, rewritten
+    c.close()
+    return out, skipped, []
 
 
 def _eng_key(cm):
@@ -221,17 +176,12 @@ def main():
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args()
 
-    rows, skipped, rewritten = collect()
-    print('收进标准索引：%d 条' % len(rows))
-    print('  其中改写了电压：%d 条（原值存 orig_std_v）' % len(rewritten))
-    print('  仍不收进索引（中高压 / 无依据）：%d 条' % len(skipped))
+    rows, skipped, _ = collect()
+    print('收进标准索引：%d 条（只含真标准电压，不改写）' % len(rows))
+    print('  三相电压不合口径、不进索引：%d 条' % len(skipped))
     from collections import Counter
-    rc = Counter((a, b) for _, a, b in rewritten)
-    print('  ── 改写明细（原电压 → 标准档）')
-    for (a, b), n in sorted(rc.items(), key=lambda x: (-x[1], str(x[0][0]))):
-        print('    %-10r → %-5s %3d 条' % (a, b, n))
     if skipped:
-        print('  ── 不收进索引明细')
+        print('  ── 明细（按电压）')
         for k, v in Counter(s for _, s in skipped).most_common():
             ex = [n for n, s in skipped if s == k][:2]
             print('    %-14r %3d  %s' % (k, v, ex))
@@ -257,17 +207,20 @@ def main():
     shutil.copy2(NON_DB, bak)
     print('\n已备份：%s' % bak)
 
-    # orig_std_v 列（存被改写前的原电压，便于追溯/回滚）
+    # 不再有电压改写 → 清掉上一版遗留的 orig_std_v 列，避免误导
     cols = [x[1] for x in n.execute("PRAGMA table_info(std_index)")]
-    if 'orig_std_v' not in cols:
-        n.execute("ALTER TABLE std_index ADD COLUMN orig_std_v TEXT")
-        print('已新增列 orig_std_v')
+    if 'orig_std_v' in cols:
+        try:
+            n.execute("ALTER TABLE std_index DROP COLUMN orig_std_v")
+            print('已删除遗留列 orig_std_v')
+        except Exception as e:
+            print('删除 orig_std_v 失败（忽略）：%s' % e)
 
     n.execute("delete from std_index")
     n.executemany("""insert into std_index(name,model_code,e_model,e_brand,std_v,
-                       shell_code,family_code,prp_kva,updated_at,orig_std_v)
+                       shell_code,family_code,prp_kva,updated_at)
                      values(:name,:model_code,:e_model,:e_brand,:std_v,
-                       :shell_code,:family_code,:prp_kva,:updated_at,:orig_std_v)""", rows)
+                       :shell_code,:family_code,:prp_kva,:updated_at)""", rows)
     n.commit()
     cnt = n.execute("select count(*) from std_index").fetchone()[0]
     j = n.execute("select count(*) from std_index where e_model is null or e_model=''").fetchone()[0]
