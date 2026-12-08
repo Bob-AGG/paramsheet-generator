@@ -35,16 +35,45 @@ def parse_name(name):
 
 
 def std_line_voltages(std_db=STD_DB):
-    """标准电压清单（dict_voltage，用户 2026-11-17 定的 14 条）的线电压段集合"""
+    """标准电压清单 → {(freq, is_single): {线电压段}}
+
+    2026-12-08 修：原实现把所有相数/频率的电压混成一个集合，导致
+      60Hz 的 400V、50Hz 的 440V 之类也会被判为标准（因为别的频率里含该段）。
+    改为按 (频率, 是否单相) 分开取标准集，逐条按自身频率/相数校核。
+    """
     import re
     c = sqlite3.connect(std_db)
-    out = set()
-    for (v,) in c.execute("select voltage from dict_voltage"):
+    out = {}
+    for phase, freq, v in c.execute("select phase,freq,voltage from dict_voltage"):
         m = re.match(r'^(\d+)', (v or '').strip())
-        if m:
-            out.add(m.group(1))
+        if not m:
+            continue
+        is_single = str(phase).strip() == '1'
+        out.setdefault((str(freq).strip(), is_single), set()).add(m.group(1))
     c.close()
     return out
+
+
+def phase_of(rec_freqs, cur):
+    """取该记录当前频率的「频率串」（如 '50Hz / 1P / PF1.0'），判单相用
+
+    2026-12-08 踩坑：库里单相写法不统一，'1P' 和 '1 P'（带空格）都有，
+    直接 `'1P' in s` 会漏掉 '1 P' 把单相误判成三相 → 必须先归一化去空白。
+    """
+    if not isinstance(rec_freqs, dict):
+        return ''
+    fv = rec_freqs.get(cur)
+    if isinstance(fv, dict) and fv.get('freq'):
+        return str(fv['freq'])
+    for fv in rec_freqs.values():
+        if isinstance(fv, dict) and fv.get('freq'):
+            return str(fv['freq'])
+    return ''
+
+
+def is_single_phase(freq_str):
+    """'60Hz / 1 P / PF 1.0'、'50Hz / 1P / PF1.0' 均判为单相"""
+    return '1P' in str(freq_str or '').replace(' ', '').upper()
 
 
 def line_of(sv):
@@ -60,7 +89,7 @@ def collect(std_db=STD_DB):
     旧脚本按 std_v=='400/230V' 字符串比对 → 漏收 702 条。改为按线电压段匹配
     dict_voltage（用户 2026-11-17 定的标准电压清单），规则本身不变。
     """
-    valid = std_line_voltages(std_db)
+    valid_sets = std_line_voltages(std_db)
     c = sqlite3.connect(std_db)
     c.row_factory = sqlite3.Row
     out = []
@@ -77,6 +106,9 @@ def collect(std_db=STD_DB):
         fv = freqs.get(cur) or {}
         pn = parse_name(r['name'])
         sv = (cm.get('std_v') or '').strip()
+        # 按该记录自身的频率 + 相数，取对应标准集校核（不再混用）
+        is_single = is_single_phase(phase_of(freqs, cur))
+        valid = valid_sets.get((cur, is_single), set())
         if line_of(sv) not in valid:
             skipped.append((r['name'], sv))
             continue
