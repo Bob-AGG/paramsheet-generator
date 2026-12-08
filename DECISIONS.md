@@ -16,7 +16,7 @@
 | 4 | `template_zh.pptx` 51MB 超 GitHub 建议上限 → 是否转 LFS | 实际已转 LFS（`.gitattributes` 跟踪 `*.pptx` `*.db`），2026-12-08 已推送 github，文件以指针入库 | 2026-12-08 核实 |
 | 5 | 46 条 pending 非标准电压归属 | **待确认**（当前库只剩 1 条 pending，可能已处理，需核实后再问） | — |
 | 6 | **标准电压口径**：用户 2026-12-08 补全为「50Hz=400/230V；60Hz=220/127V 或 440/254V」 | **已定并执行**。三相标准电压锁定这 3 档；单相沿用 11-17 清单（50Hz 230/115·240/120；60Hz 230/115·240/120）。`dict_voltage` 14→7 条，`std_index` 1925→**1803**（187 条按口径归非标）。同时修了脚本一个真 bug：原来把所有频率/相数电压混一个集合，60Hz 的 400V 被误判标准 | 2026-12-08 |
-| 7 | **参数单输出三项统一**（2026-12-08 14:50 用户指令） | **已执行**。① Standard voltage(`std_v`) = 用户标准口径：三相 50Hz→`400/230V`，60Hz 线电压<260→`220/127V`、>=260→`440/254V` ② Available voltage(`opt_v`) 与 std_v 写**完全一样** ③ 第二页 Winding connections (standard)(`g_conn`) 一律 `Star`。共改 **1897 条**；中高压(27条)、单相(114条)按要求**不动**。工具 `tools/normalize_voltage_conn.py` | 2026-12-08 |
+| 7 | **参数单输出三项统一**（2026-12-08 14:50 用户指令） | **已执行**。① Standard voltage(`std_v`) = 用户标准口径：三相 50Hz→`400/230V`，60Hz 线电压<260→`220/127V`、>=260→`440/254V` ② Available voltage(`opt_v`) 与 std_v 写**完全一样** ③ 第二页 Winding connections (standard)(`g_conn`) 一律 `Star`。实改 **1848 条**（全部 zone=std 低压三相）；**单相 113 条、中高压 26 条、gas 52 条、pending 1 条一律不动**（gas 首轮误改 51 条已还原）。改后低压三相 1851 条 `std_v` 仅剩三档：400/230V 1361 · 440/254V 262 · 220/127V 228；`opt_v==std_v` 1851/1851、`g_conn==Star` 1851/1851。`std_index` 重建 1964 条（gas 记录不入索引，实测 gas∩index=0）。工具 `tools/normalize_voltage_conn.py` | 2026-12-08 |
 
 ---
 
