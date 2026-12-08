@@ -107,11 +107,14 @@ def collect(std_db=STD_DB):
         pn = parse_name(r['name'])
         sv = (cm.get('std_v') or '').strip()
         # 按该记录自身的频率 + 相数，取对应标准集校核（不再混用）
+        # 2026-12-08 用户定：「单相先不管，提取到多少就多少，先做三相」
+        #   → 单相不做电压过滤，直接纳入；只对三相校核标准电压口径
         is_single = is_single_phase(phase_of(freqs, cur))
-        valid = valid_sets.get((cur, is_single), set())
-        if line_of(sv) not in valid:
-            skipped.append((r['name'], sv))
-            continue
+        if not is_single:
+            valid = valid_sets.get((cur, False), set())
+            if line_of(sv) not in valid:
+                skipped.append((r['name'], sv))
+                continue
         out.append({
             'name': r['name'],
             'model_code': pn['model_code'] or r['model'] or '',
