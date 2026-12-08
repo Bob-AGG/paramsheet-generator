@@ -88,12 +88,19 @@ def collect(std_db=STD_DB):
     2026-12-08：12-07 合并后电压语义变为 std_v='400' + opt_v='380/220V · 415/240V'，
     旧脚本按 std_v=='400/230V' 字符串比对 → 漏收 702 条。改为按线电压段匹配
     dict_voltage（用户 2026-11-17 定的标准电压清单），规则本身不变。
+
+    2026-12-08 用户二次指示：「电压与刚才发你不符合的不要直接放到非标。
+    把电压改掉然后放到标准一份」→ 三相电压不合口径的，不再一律踢去非标，
+    而是按该动力的标准档改写后收进标准索引，原值写 orig_std_v 备查。
+      ① 中高压（线电压 >= 1000V）不改 —— 那是真高压机组，改成 400 等于编数据
+      ② 该动力在同频率已有标准档 → 对齐过去（有据可依）
+      ③ 该动力无任何标准档 → 按就近原则：50Hz→400；60Hz 线电压 <260→220，>=260→440
     """
     valid_sets = std_line_voltages(std_db)
     c = sqlite3.connect(std_db)
     c.row_factory = sqlite3.Row
-    out = []
-    skipped = []
+    # ---------- 第一遍：读全部 zone=std 记录，并按「动力」收集其标准档 ----------
+    recs = []
     for r in c.execute("select name, model, shell_code, family_code, data, updated_at "
                        "from models where zone='std'"):
         try:
@@ -106,28 +113,107 @@ def collect(std_db=STD_DB):
         fv = freqs.get(cur) or {}
         pn = parse_name(r['name'])
         sv = (cm.get('std_v') or '').strip()
-        # 按该记录自身的频率 + 相数，取对应标准集校核（不再混用）
-        # 2026-12-08 用户定：「单相先不管，提取到多少就多少，先做三相」
-        #   → 单相不做电压过滤，直接纳入；只对三相校核标准电压口径
         is_single = is_single_phase(phase_of(freqs, cur))
-        if not is_single:
+        recs.append(dict(row=r, cm=cm, fv=fv, cur=cur, pn=pn, sv=sv,
+                         is_single=is_single, ok=None, new_sv=sv))
+    c.close()
+
+    # 动力 -> 频率 -> 已有标准档集合（只统计三相，判依据用）
+    eng_std = {}
+    for it in recs:
+        if it['is_single']:
+            continue
+        vol = line_of(it['sv'])
+        valid = valid_sets.get((it['cur'], False), set())
+        if vol not in valid:
+            continue
+        key = _eng_key(it['cm'])
+        if not key:
+            continue
+        eng_std.setdefault(key, {}).setdefault(it['cur'], set()).add(vol)
+
+    # ---------- 第二遍：判定/改写 ----------
+    out = []
+    skipped = []      # 仍不收进索引（中高压）
+    rewritten = []    # 改了电压的
+    for it in recs:
+        cur, sv = it['cur'], it['sv']
+        if it['is_single']:
+            # 用户 2026-12-08：「单相先不管，提取到多少就多少」→ 不判电压
+            it['ok'] = True
+        else:
+            vol = line_of(sv)
             valid = valid_sets.get((cur, False), set())
-            if line_of(sv) not in valid:
-                skipped.append((r['name'], sv))
-                continue
+            if vol in valid:
+                it['ok'] = True
+            elif _is_hv(vol):
+                # 中高压绝不改写（DECISIONS 第 3 条：中高压一律视为非标）
+                it['ok'] = False
+                skipped.append((it['row']['name'], sv))
+            else:
+                tgt = _pick_std_volt(eng_std, _eng_key(it['cm']), cur, vol)
+                if tgt:
+                    it['ok'] = True
+                    it['new_sv'] = tgt
+                    rewritten.append((it['row']['name'], sv, tgt))
+                else:
+                    it['ok'] = False
+                    skipped.append((it['row']['name'], sv))
+
+        if not it['ok']:
+            continue
+        r, pn = it['row'], it['pn']
+        cm, fv = it['cm'], it['fv']
         out.append({
             'name': r['name'],
             'model_code': pn['model_code'] or r['model'] or '',
             'e_model': (cm.get('e_model') or pn['engine_model'] or '').strip(),
             'e_brand': (cm.get('e_brand') or '').strip(),
-            'std_v': sv,
+            'std_v': it['new_sv'],
             'shell_code': r['shell_code'],
             'family_code': r['family_code'],
             'prp_kva': fv.get('prp_kva') or '',
             'updated_at': r['updated_at'],
+            'orig_std_v': it['sv'] if it['new_sv'] != it['sv'] else None,
         })
-    c.close()
-    return out, skipped
+    return out, skipped, rewritten
+
+
+def _eng_key(cm):
+    """动力标识：品牌 + 发动机型号，做归一化（去符号/大写）便于跨记录对齐"""
+    import re
+    e = re.sub(r'[^A-Z0-9]', '', str(cm.get('e_model') or '').upper())
+    b = re.sub(r'[^A-Z0-9]', '', str(cm.get('e_brand') or '').upper())
+    return (b, e) if e else None
+
+
+def _is_hv(vol):
+    """线电压 >= 1000V 视为中高压，不参与低压标准档改写"""
+    try:
+        return int(str(vol)) >= 1000
+    except Exception:
+        return False
+
+
+def _pick_std_volt(eng_std, key, cur, vol):
+    """把非标准电压就近映射到该频率的标准档
+
+    只按电压数值就近，不用「同动力推断」—— 后者会让同一个原电压
+    在 A 型号映射到 440、B 型号映射到 220（实测 60Hz 400V 就分裂成 18/8 两条路），
+    同一个电压两种结果不可接受，故统一规则：
+      50Hz → 400（唯一标准档）
+      60Hz → 线电压 < 260 归 220，>= 260 归 440
+    原电压缺失的返回 None（不猜，保持不收进索引）。
+    """
+    try:
+        v = int(str(vol).strip())
+    except Exception:
+        return None
+    if cur == '50Hz':
+        return '400'
+    if cur == '60Hz':
+        return '220' if v < 260 else '440'
+    return None
 
 
 def main():
@@ -135,13 +221,20 @@ def main():
     ap.add_argument('--apply', action='store_true')
     args = ap.parse_args()
 
-    rows, skipped = collect()
-    print('标准库 zone=std 且电压在标准清单：%d 条' % len(rows))
-    print('  zone=std 但电压不在标准清单（不收进索引）：%d 条' % len(skipped))
+    rows, skipped, rewritten = collect()
+    print('收进标准索引：%d 条' % len(rows))
+    print('  其中改写了电压：%d 条（原值存 orig_std_v）' % len(rewritten))
+    print('  仍不收进索引（中高压 / 无依据）：%d 条' % len(skipped))
     from collections import Counter
-    for k, v in Counter(s for _, s in skipped).most_common():
-        ex = [n for n, s in skipped if s == k][:2]
-        print('    %-14r %3d  %s' % (k, v, ex))
+    rc = Counter((a, b) for _, a, b in rewritten)
+    print('  ── 改写明细（原电压 → 标准档）')
+    for (a, b), n in sorted(rc.items(), key=lambda x: (-x[1], str(x[0][0]))):
+        print('    %-10r → %-5s %3d 条' % (a, b, n))
+    if skipped:
+        print('  ── 不收进索引明细')
+        for k, v in Counter(s for _, s in skipped).most_common():
+            ex = [n for n, s in skipped if s == k][:2]
+            print('    %-14r %3d  %s' % (k, v, ex))
 
     n = sqlite3.connect(NON_DB)
     n.row_factory = sqlite3.Row
@@ -164,11 +257,17 @@ def main():
     shutil.copy2(NON_DB, bak)
     print('\n已备份：%s' % bak)
 
+    # orig_std_v 列（存被改写前的原电压，便于追溯/回滚）
+    cols = [x[1] for x in n.execute("PRAGMA table_info(std_index)")]
+    if 'orig_std_v' not in cols:
+        n.execute("ALTER TABLE std_index ADD COLUMN orig_std_v TEXT")
+        print('已新增列 orig_std_v')
+
     n.execute("delete from std_index")
     n.executemany("""insert into std_index(name,model_code,e_model,e_brand,std_v,
-                       shell_code,family_code,prp_kva,updated_at)
+                       shell_code,family_code,prp_kva,updated_at,orig_std_v)
                      values(:name,:model_code,:e_model,:e_brand,:std_v,
-                       :shell_code,:family_code,:prp_kva,:updated_at)""", rows)
+                       :shell_code,:family_code,:prp_kva,:updated_at,:orig_std_v)""", rows)
     n.commit()
     cnt = n.execute("select count(*) from std_index").fetchone()[0]
     j = n.execute("select count(*) from std_index where e_model is null or e_model=''").fetchone()[0]
